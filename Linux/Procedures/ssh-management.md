@@ -149,11 +149,17 @@ Host bastion.example.com
     Hostname bastion.example.com
     User bastion-user
     Identityfile /path/to/bastion-key.key
+    IdentitiesOnly yes
+    ServerAliveInterval 30
+    ServerAliveCountMax 3
 Host remote-host
     Hostname destination.remote.host
     User host-username
     ProxyJump bastion.example.com
     Identityfile /path/to/remote-host-key.key
+    IdentitiesOnly yes
+    ServerAliveInterval 30
+    ServerAliveCountMax 3
 ```
 
 ### Use the bastion as a SOCKS5 Proxy
@@ -224,7 +230,7 @@ PermitRootLogin no
 
 # Disable password login
 PasswordAuthentication no
-AuthenticationMethods publickey,keyboard-interactive:pam # might be broken
+AuthenticationMethods publickey
 
 # Configure idle time logout in seconds
 ClientAliveInterval 300
@@ -233,32 +239,295 @@ ClientAliveInterval 300
 AllowUsers bastionuser
 ```
 
-Remove any existing host keys with the command ```rm /etc/ssh/ssh_host_*``` then regenerate host keys with the following commands
+### Cryptography
+
+The settings below follow the [USG follow-up joint statement on post-quantum cryptography](https://www.cisa.gov/news-events/news/usg-follow-joint-statement-post-quantum-cryptography) (ODNI, ONCD, NSA, CISA and NIST, 30 December 2026) and the [NIST transition timelines](https://csrc.nist.gov/projects/crypto-transitions/timelines) it refers to:
+
+|Algorithms|Status|In OpenSSH|
+|---|---|---|
+|Elliptic curves smaller than 384 bits|Deprecated now, disallowed after 31 December 2027|`ssh-ed25519`, `ecdsa-sha2-nistp256`, `curve25519-sha256`, `ecdh-sha2-nistp256`|
+|RSA (2048 bits or more), P-384, P-521|Interim only: acceptable through 2028, deprecated from 2029|`rsa-sha2-256/512`, `ecdsa-sha2-nistp384/521`, `ecdh-sha2-nistp384/521`|
+|ML-KEM, ML-DSA|The post-quantum standards to migrate to|`mlkem768x25519-sha256` (OpenSSH 9.9+), `ssh-mldsa87-p384` (OpenSSH 10.7+)|
+
+Finite-field Diffie-Hellman key exchange is dropped as well (`sshd` stopped offering it by default in OpenSSH 10.0), so filtering `/etc/ssh/moduli` is no longer needed. Ciphers and MACs are unchanged: the statement only covers public-key algorithms.
+
+What to use, based on the OpenSSH version of the server (check with `ssh -V`). Each version links to its complete procedure:
+
+|OpenSSH version|Key exchange|Host, user and CA keys|`ssh-keygen` options|
+|---|---|---|---|
+|[8.9 to 9.0](#openssh-89-to-90) (Ubuntu 22.04)|`ecdh-sha2-nistp384`, `ecdh-sha2-nistp521` (interim, not post-quantum)|ECDSA P-384 or RSA 4096|`-t ecdsa -b 384` or `-t rsa -b 4096`|
+|[9.1 to 9.8](#openssh-91-to-98) (Ubuntu 24.04)|`ecdh-sha2-nistp384`, `ecdh-sha2-nistp521` (interim, not post-quantum)|ECDSA P-384 or RSA 4096|`-t ecdsa -b 384` or `-t rsa -b 4096`|
+|[9.9 to 10.5](#openssh-99-to-105) (Ubuntu 26.04)|`mlkem768x25519-sha256`|ECDSA P-384 or RSA 4096|`-t ecdsa -b 384` or `-t rsa -b 4096`|
+|[10.6](#openssh-106)|`mlkem768x25519-sha256`|ML-DSA-44 + Ed25519 hybrid|`-t mldsa44-ed25519`|
+|[10.7 or newer](#openssh-107-or-newer)|`mlkem768x25519-sha256`|ML-DSA-87 + ECDSA P-384 hybrid|`-t mldsa87-p384`|
+
+Follow the procedure for the OpenSSH version of the server. For user and CA keys, a key only works if every machine that handles it knows its type: the client and the server for a user key, the machine that signs and the servers for a CA key. Use the key type from the row of the oldest OpenSSH involved.
+
+About the key exchange algorithms:
+
+* `mlkem768x25519-sha256` is a hybrid of ML-KEM-768 (the parameter set NIST recommends as default) and X25519. OpenSSH has no pure ML-KEM key exchange, and NIST allows hybrids in which at least one input comes from an approved scheme such as ML-KEM.
+* `ecdh-sha2-nistp384` and `ecdh-sha2-nistp521` are approved by NIST as an interim step only. They are not post-quantum: traffic recorded today can be decrypted once a large enough quantum computer exists. From OpenSSH 9.9 they are only the fallback for clients without ML-KEM: remove them from `KexAlgorithms` once all your clients run OpenSSH 9.9 or newer.
+* `sntrup761x25519-sha512@openssh.com` is post-quantum and exists in all the versions above, but it is not a NIST standard, so it is not part of the configurations. On a server older than OpenSSH 9.9, put it first in `KexAlgorithms` if protection of recorded traffic matters more to you than using only NIST-approved algorithms.
+
+Before you start, on any version:
+
+1. **Re-issue the user keys and the CA key with a key type from the table. Every configuration below rejects Ed25519 and ECDSA P-256 user keys and certificates, so otherwise you might lose access to your server!**
+2. If you applied an older version of this guide, delete `/etc/ssh/sshd_config.d/ssh-audit_hardening.conf`.
+3. Keep your current session open until the last step of the procedure succeeded.
+
+#### OpenSSH 8.9 to 9.0
+
+Ubuntu 22.04 ships OpenSSH 8.9. These versions have no ML-KEM, so the key exchange is not post-quantum: treat this configuration as temporary and plan the upgrade. They also have no `RequiredRSASize`, so `sshd` cannot enforce a minimum RSA key size: check yourself that no user or CA RSA key is smaller than 3072 bits.
+
+**Step 1.** Replace the host keys:
 
 ```bash
+rm /etc/ssh/ssh_host_*
+ssh-keygen -t ecdsa -b 384 -f /etc/ssh/ssh_host_ecdsa_key -N ""
 ssh-keygen -t rsa -b 4096 -f /etc/ssh/ssh_host_rsa_key -N ""
-ssh-keygen -t ed25519 -f /etc/ssh/ssh_host_ed25519_key -N ""
 ```
 
-Deactivate Diffie-Hellman short moduli. Diffie-Hellman (DH) key exchange protocol is used to exchange shared secret (encryption key) between client and server. Short moduli (smaller prime numbers) are vulnerable to the [Logjam attack](https://weakdh.org/). To counter this with respect to OpenSSH configuration, Mozilla suggests [deactivating short moduli](https://infosec.mozilla.org/guidelines/openssh) with the command:
+**Step 2.** Write the configuration:
 
 ```bash
-awk '$5 >= 3071' /etc/ssh/moduli > /etc/ssh/moduli.tmp && mv /etc/ssh/moduli.tmp /etc/ssh/moduli
+cat > /etc/ssh/sshd_config.d/hardening.conf << 'EOF'
+# Host keys: ECDSA P-384 and RSA 4096
+HostKey /etc/ssh/ssh_host_ecdsa_key
+HostKey /etc/ssh/ssh_host_rsa_key
+
+# Key exchange: P-384 and P-521 (interim, not post-quantum)
+KexAlgorithms ecdh-sha2-nistp384,ecdh-sha2-nistp521
+
+# Ciphers and MACs, as per sshaudit.com hardening guide
+Ciphers chacha20-poly1305@openssh.com,aes256-gcm@openssh.com,aes128-gcm@openssh.com,aes256-ctr,aes192-ctr,aes128-ctr
+MACs hmac-sha2-256-etm@openssh.com,hmac-sha2-512-etm@openssh.com,umac-128-etm@openssh.com
+
+# Host key, user key and CA signatures: P-384, P-521 and RSA
+HostKeyAlgorithms ecdsa-sha2-nistp384,ecdsa-sha2-nistp384-cert-v01@openssh.com,rsa-sha2-512,rsa-sha2-512-cert-v01@openssh.com,rsa-sha2-256,rsa-sha2-256-cert-v01@openssh.com
+PubkeyAcceptedAlgorithms ecdsa-sha2-nistp384,ecdsa-sha2-nistp384-cert-v01@openssh.com,ecdsa-sha2-nistp521,ecdsa-sha2-nistp521-cert-v01@openssh.com,rsa-sha2-512,rsa-sha2-512-cert-v01@openssh.com,rsa-sha2-256,rsa-sha2-256-cert-v01@openssh.com
+CASignatureAlgorithms ecdsa-sha2-nistp384,ecdsa-sha2-nistp521,rsa-sha2-512,rsa-sha2-256
+EOF
 ```
 
-Enable the RSA and ED25519 HostKey directives in the /etc/ssh/sshd_config file:
+**Step 3.** Test the configuration, then restart the SSH server:
 
 ```bash
-sed -i 's/^\#HostKey \/etc\/ssh\/ssh_host_\(rsa\|ed25519\)_key$/HostKey \/etc\/ssh\/ssh_host_\1_key/g' /etc/ssh/sshd_config
+sshd -t && systemctl restart ssh # the service is named sshd on RHEL-based systems
 ```
 
-Restrict supported key exchange, cipher, and MAC algorithms
+**Step 4.** From a second terminal, check that you can still log in and that the client reports this key exchange:
 
 ```bash
-echo -e "\n# Restrict key exchange, cipher, and MAC algorithms, as per sshaudit.com\n# hardening guide.\nKexAlgorithms curve25519-sha256,curve25519-sha256@libssh.org,diffie-hellman-group16-sha512,diffie-hellman-group18-sha512,diffie-hellman-group-exchange-sha256\nCiphers chacha20-poly1305@openssh.com,aes256-gcm@openssh.com,aes128-gcm@openssh.com,aes256-ctr,aes192-ctr,aes128-ctr\nMACs hmac-sha2-256-etm@openssh.com,hmac-sha2-512-etm@openssh.com,umac-128-etm@openssh.com\nHostKeyAlgorithms ssh-ed25519,ssh-ed25519-cert-v01@openssh.com,sk-ssh-ed25519@openssh.com,sk-ssh-ed25519-cert-v01@openssh.com,rsa-sha2-256,rsa-sha2-512,rsa-sha2-256-cert-v01@openssh.com,rsa-sha2-512-cert-v01@openssh.com" > /etc/ssh/sshd_config.d/ssh-audit_hardening.conf
+ssh -v user@server true 2>&1 | grep 'kex: algorithm'
+# debug1: kex: algorithm: ecdh-sha2-nistp384
 ```
 
-Probably the simplest yet most effective control is to implement a second factor authentication in your SSH server. [Google’s Google Authenticator PAM module](https://goteleport.com/blog/ssh-2fa-tutorial/) is the popular choice. But it only supports TOTP-based authentication. For more robust authentication, opt for solutions that enable authentication based on [U2F](https://www.yubico.com/authentication-standards/fido-u2f/) or [WebAuthn](https://en.wikipedia.org/wiki/WebAuthn) for SSH.
+#### OpenSSH 9.1 to 9.8
+
+Ubuntu 24.04 ships OpenSSH 9.6. These versions have no ML-KEM, so the key exchange is not post-quantum: treat this configuration as temporary and plan the upgrade (Ubuntu 26.04 ships OpenSSH 10.2).
+
+**Step 1.** Replace the host keys:
+
+```bash
+rm /etc/ssh/ssh_host_*
+ssh-keygen -t ecdsa -b 384 -f /etc/ssh/ssh_host_ecdsa_key -N ""
+ssh-keygen -t rsa -b 4096 -f /etc/ssh/ssh_host_rsa_key -N ""
+```
+
+**Step 2.** Write the configuration:
+
+```bash
+cat > /etc/ssh/sshd_config.d/hardening.conf << 'EOF'
+# Host keys: ECDSA P-384 and RSA 4096
+HostKey /etc/ssh/ssh_host_ecdsa_key
+HostKey /etc/ssh/ssh_host_rsa_key
+
+# Key exchange: P-384 and P-521 (interim, not post-quantum)
+KexAlgorithms ecdh-sha2-nistp384,ecdh-sha2-nistp521
+
+# Ciphers and MACs, as per sshaudit.com hardening guide
+Ciphers chacha20-poly1305@openssh.com,aes256-gcm@openssh.com,aes128-gcm@openssh.com,aes256-ctr,aes192-ctr,aes128-ctr
+MACs hmac-sha2-256-etm@openssh.com,hmac-sha2-512-etm@openssh.com,umac-128-etm@openssh.com
+
+# Host key, user key and CA signatures: P-384, P-521 and RSA of 3072 bits or more
+HostKeyAlgorithms ecdsa-sha2-nistp384,ecdsa-sha2-nistp384-cert-v01@openssh.com,rsa-sha2-512,rsa-sha2-512-cert-v01@openssh.com,rsa-sha2-256,rsa-sha2-256-cert-v01@openssh.com
+PubkeyAcceptedAlgorithms ecdsa-sha2-nistp384,ecdsa-sha2-nistp384-cert-v01@openssh.com,ecdsa-sha2-nistp521,ecdsa-sha2-nistp521-cert-v01@openssh.com,rsa-sha2-512,rsa-sha2-512-cert-v01@openssh.com,rsa-sha2-256,rsa-sha2-256-cert-v01@openssh.com
+CASignatureAlgorithms ecdsa-sha2-nistp384,ecdsa-sha2-nistp521,rsa-sha2-512,rsa-sha2-256
+RequiredRSASize 3072
+EOF
+```
+
+**Step 3.** Test the configuration, then restart the SSH server:
+
+```bash
+sshd -t && systemctl restart ssh # the service is named sshd on RHEL-based systems
+```
+
+**Step 4.** From a second terminal, check that you can still log in and that the client reports this key exchange:
+
+```bash
+ssh -v user@server true 2>&1 | grep 'kex: algorithm'
+# debug1: kex: algorithm: ecdh-sha2-nistp384
+```
+
+#### OpenSSH 9.9 to 10.5
+
+Ubuntu 26.04 ships OpenSSH 10.2. These versions have the post-quantum key exchange, but no post-quantum signatures yet.
+
+**Step 1.** Replace the host keys:
+
+```bash
+rm /etc/ssh/ssh_host_*
+ssh-keygen -t ecdsa -b 384 -f /etc/ssh/ssh_host_ecdsa_key -N ""
+ssh-keygen -t rsa -b 4096 -f /etc/ssh/ssh_host_rsa_key -N ""
+```
+
+**Step 2.** Write the configuration:
+
+```bash
+cat > /etc/ssh/sshd_config.d/hardening.conf << 'EOF'
+# Host keys: ECDSA P-384 and RSA 4096
+HostKey /etc/ssh/ssh_host_ecdsa_key
+HostKey /etc/ssh/ssh_host_rsa_key
+
+# Key exchange: ML-KEM hybrid first, P-384 and P-521 for clients without ML-KEM
+KexAlgorithms mlkem768x25519-sha256,ecdh-sha2-nistp384,ecdh-sha2-nistp521
+
+# Ciphers and MACs, as per sshaudit.com hardening guide
+Ciphers chacha20-poly1305@openssh.com,aes256-gcm@openssh.com,aes128-gcm@openssh.com,aes256-ctr,aes192-ctr,aes128-ctr
+MACs hmac-sha2-256-etm@openssh.com,hmac-sha2-512-etm@openssh.com,umac-128-etm@openssh.com
+
+# Host key, user key and CA signatures: P-384, P-521 and RSA of 3072 bits or more
+HostKeyAlgorithms ecdsa-sha2-nistp384,ecdsa-sha2-nistp384-cert-v01@openssh.com,rsa-sha2-512,rsa-sha2-512-cert-v01@openssh.com,rsa-sha2-256,rsa-sha2-256-cert-v01@openssh.com
+PubkeyAcceptedAlgorithms ecdsa-sha2-nistp384,ecdsa-sha2-nistp384-cert-v01@openssh.com,ecdsa-sha2-nistp521,ecdsa-sha2-nistp521-cert-v01@openssh.com,rsa-sha2-512,rsa-sha2-512-cert-v01@openssh.com,rsa-sha2-256,rsa-sha2-256-cert-v01@openssh.com
+CASignatureAlgorithms ecdsa-sha2-nistp384,ecdsa-sha2-nistp521,rsa-sha2-512,rsa-sha2-256
+RequiredRSASize 3072
+EOF
+```
+
+**Step 3.** Test the configuration, then restart the SSH server:
+
+```bash
+sshd -t && systemctl restart ssh # the service is named sshd on RHEL-based systems
+```
+
+**Step 4.** From a second terminal, check that you can still log in. With a client that runs OpenSSH 9.9 or newer, it must report the post-quantum key exchange:
+
+```bash
+ssh -v user@server true 2>&1 | grep 'kex: algorithm'
+# debug1: kex: algorithm: mlkem768x25519-sha256
+```
+
+#### OpenSSH 10.6
+
+This version adds the first post-quantum signature, a hybrid of ML-DSA-44 and Ed25519. The ECDSA P-384 and RSA 4096 host keys stay, so that older clients can still verify the server.
+
+**Step 1.** Replace the host keys:
+
+```bash
+rm /etc/ssh/ssh_host_*
+ssh-keygen -t mldsa44-ed25519 -f /etc/ssh/ssh_host_mldsa44_ed25519_key -N ""
+ssh-keygen -t ecdsa -b 384 -f /etc/ssh/ssh_host_ecdsa_key -N ""
+ssh-keygen -t rsa -b 4096 -f /etc/ssh/ssh_host_rsa_key -N ""
+```
+
+**Step 2.** Write the configuration:
+
+```bash
+cat > /etc/ssh/sshd_config.d/hardening.conf << 'EOF'
+# Host keys: ML-DSA-44 + Ed25519 hybrid, then ECDSA P-384 and RSA 4096 for older clients
+HostKey /etc/ssh/ssh_host_mldsa44_ed25519_key
+HostKey /etc/ssh/ssh_host_ecdsa_key
+HostKey /etc/ssh/ssh_host_rsa_key
+
+# Key exchange: ML-KEM hybrid first, P-384 and P-521 for clients without ML-KEM
+KexAlgorithms mlkem768x25519-sha256,ecdh-sha2-nistp384,ecdh-sha2-nistp521
+
+# Ciphers and MACs, as per sshaudit.com hardening guide
+Ciphers chacha20-poly1305@openssh.com,aes256-gcm@openssh.com,aes128-gcm@openssh.com,aes256-ctr,aes192-ctr,aes128-ctr
+MACs hmac-sha2-256-etm@openssh.com,hmac-sha2-512-etm@openssh.com,umac-128-etm@openssh.com
+
+# Host key, user key and CA signatures: ML-DSA hybrid, P-384, P-521 and RSA of 3072 bits or more
+HostKeyAlgorithms ssh-mldsa44-ed25519,ssh-mldsa44-ed25519-cert,ecdsa-sha2-nistp384,ecdsa-sha2-nistp384-cert-v01@openssh.com,rsa-sha2-512,rsa-sha2-512-cert-v01@openssh.com,rsa-sha2-256,rsa-sha2-256-cert-v01@openssh.com
+PubkeyAcceptedAlgorithms ssh-mldsa44-ed25519,ssh-mldsa44-ed25519-cert,ecdsa-sha2-nistp384,ecdsa-sha2-nistp384-cert-v01@openssh.com,ecdsa-sha2-nistp521,ecdsa-sha2-nistp521-cert-v01@openssh.com,rsa-sha2-512,rsa-sha2-512-cert-v01@openssh.com,rsa-sha2-256,rsa-sha2-256-cert-v01@openssh.com
+CASignatureAlgorithms ssh-mldsa44-ed25519,ecdsa-sha2-nistp384,ecdsa-sha2-nistp521,rsa-sha2-512,rsa-sha2-256
+RequiredRSASize 3072
+EOF
+```
+
+**Step 3.** Test the configuration, then restart the SSH server:
+
+```bash
+sshd -t && systemctl restart ssh # the service is named sshd on RHEL-based systems
+```
+
+**Step 4.** From a second terminal, check that you can still log in. With a client that runs OpenSSH 9.9 or newer, it must report the post-quantum key exchange:
+
+```bash
+ssh -v user@server true 2>&1 | grep 'kex: algorithm'
+# debug1: kex: algorithm: mlkem768x25519-sha256
+```
+
+An OpenSSH 10.6 client still prefers the ECDSA host key (10.7 clients prefer the hybrid ones by default). To make it verify the server with the hybrid host key, add this to `~/.ssh/config` on the client:
+
+```conf
+Host *
+    HostKeyAlgorithms ^ssh-mldsa44-ed25519
+```
+
+#### OpenSSH 10.7 or newer
+
+This version adds a hybrid of ML-DSA-87 and ECDSA P-384, in which both halves are approved. The ECDSA P-384 and RSA 4096 host keys stay, so that older clients can still verify the server. User and CA keys of the ML-DSA-44 + Ed25519 type are still accepted, so that keys issued for OpenSSH 10.6 keep working.
+
+**Step 1.** Replace the host keys:
+
+```bash
+rm /etc/ssh/ssh_host_*
+ssh-keygen -t mldsa87-p384 -f /etc/ssh/ssh_host_mldsa87_p384_key -N ""
+ssh-keygen -t ecdsa -b 384 -f /etc/ssh/ssh_host_ecdsa_key -N ""
+ssh-keygen -t rsa -b 4096 -f /etc/ssh/ssh_host_rsa_key -N ""
+```
+
+**Step 2.** Write the configuration:
+
+```bash
+cat > /etc/ssh/sshd_config.d/hardening.conf << 'EOF'
+# Host keys: ML-DSA-87 + ECDSA P-384 hybrid, then ECDSA P-384 and RSA 4096 for older clients
+HostKey /etc/ssh/ssh_host_mldsa87_p384_key
+HostKey /etc/ssh/ssh_host_ecdsa_key
+HostKey /etc/ssh/ssh_host_rsa_key
+
+# Key exchange: ML-KEM hybrid first, P-384 and P-521 for clients without ML-KEM
+KexAlgorithms mlkem768x25519-sha256,ecdh-sha2-nistp384,ecdh-sha2-nistp521
+
+# Ciphers and MACs, as per sshaudit.com hardening guide
+Ciphers chacha20-poly1305@openssh.com,aes256-gcm@openssh.com,aes128-gcm@openssh.com,aes256-ctr,aes192-ctr,aes128-ctr
+MACs hmac-sha2-256-etm@openssh.com,hmac-sha2-512-etm@openssh.com,umac-128-etm@openssh.com
+
+# Host key, user key and CA signatures: ML-DSA hybrids, P-384, P-521 and RSA of 3072 bits or more
+HostKeyAlgorithms ssh-mldsa87-p384,ssh-mldsa87-p384-cert,ecdsa-sha2-nistp384,ecdsa-sha2-nistp384-cert-v01@openssh.com,rsa-sha2-512,rsa-sha2-512-cert-v01@openssh.com,rsa-sha2-256,rsa-sha2-256-cert-v01@openssh.com
+PubkeyAcceptedAlgorithms ssh-mldsa87-p384,ssh-mldsa87-p384-cert,ssh-mldsa44-ed25519,ssh-mldsa44-ed25519-cert,ecdsa-sha2-nistp384,ecdsa-sha2-nistp384-cert-v01@openssh.com,ecdsa-sha2-nistp521,ecdsa-sha2-nistp521-cert-v01@openssh.com,rsa-sha2-512,rsa-sha2-512-cert-v01@openssh.com,rsa-sha2-256,rsa-sha2-256-cert-v01@openssh.com
+CASignatureAlgorithms ssh-mldsa87-p384,ssh-mldsa44-ed25519,ecdsa-sha2-nistp384,ecdsa-sha2-nistp521,rsa-sha2-512,rsa-sha2-256
+RequiredRSASize 3072
+EOF
+```
+
+**Step 3.** Test the configuration, then restart the SSH server:
+
+```bash
+sshd -t && systemctl restart ssh # the service is named sshd on RHEL-based systems
+```
+
+**Step 4.** From a second terminal, check that you can still log in. With a client that runs OpenSSH 9.9 or newer, it must report the post-quantum key exchange:
+
+```bash
+ssh -v user@server true 2>&1 | grep 'kex: algorithm'
+# debug1: kex: algorithm: mlkem768x25519-sha256
+```
+
+### Second factor authentication and sudo
+
+Probably the simplest yet most effective control is to implement a second factor authentication in your SSH server. [Google’s Google Authenticator PAM module](https://goteleport.com/blog/ssh-2fa-tutorial/) is the popular choice. But it only supports TOTP-based authentication. For more robust authentication, opt for solutions that enable authentication based on [U2F](https://www.yubico.com/authentication-standards/fido-u2f/) or [WebAuthn](https://en.wikipedia.org/wiki/WebAuthn) for SSH. Keep in mind that the OpenSSH FIDO key types `ecdsa-sk` and `ed25519-sk` use P-256 and Ed25519, so the configurations above reject them. OpenSSH 10.7 adds a P-384 type (`ecdsa384-sk`): to use it, add `sk-ecdsa-sha2-nistp384@openssh.com` to `PubkeyAcceptedAlgorithms`.
 
 If, after adding an extra user, and you login via SSH you need to input the password for `sudo`, please run `visudo` and add the following lines at the end of the file then restart `ssh` service (this is made for `ubuntu` user):
 
@@ -291,6 +560,9 @@ ubuntu ALL=(ALL) NOPASSWD:ALL
 * [Visual Guide to SSH tunnels](https://robotmoon.com/ssh-tunnels/)
 * [`ssh_config` Docs](https://man7.org/linux/man-pages/man5/ssh_config.5.html)
 * [ssh-audit.com](https://www.sshaudit.com/hardening_guides.html)
+* [CISA - USG Follow-Up Joint Statement on Post Quantum Cryptography](https://www.cisa.gov/news-events/news/usg-follow-joint-statement-post-quantum-cryptography)
+* [NIST - Cryptographic Algorithm Transitions](https://csrc.nist.gov/projects/crypto-transitions)
+* [OpenSSH - Post-Quantum Cryptography](https://www.openssh.org/pq.html)
 
 ## Future Update
 
