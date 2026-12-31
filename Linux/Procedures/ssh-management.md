@@ -21,13 +21,15 @@ On the servers, you simply tell the server the public key of your CA and the ser
 
 #### Basic
 
-Generate a certificate authority public-private key pair of which you should keep the private key very secure:
+Generate a certificate authority public-private key pair of which you should keep the private key very secure. Keep it on a machine that is not a server, and never copy it to the servers:
 
 ```bash
-umask 077                        # you want it to be private
+umask 077                                # you want it to be private
 mkdir ~/my-ca && cd ~/my-ca
-ssh-keygen -C CA -f ca -b 4096  # be sure to use a passphrase and store it securely
+ssh-keygen -t ecdsa -b 384 -C CA -f ca  # be sure to use a passphrase and store it securely
 ```
+
+The servers must accept the key type of the CA and of the developers. ECDSA P-384 works with every OpenSSH version in the table of the [Cryptography](#cryptography) section, which also lists the post-quantum key types of the newer versions.
 
 Upload the public key of your CA on your server at ```/etc/ssh/ca.pub```.
 
@@ -38,11 +40,17 @@ On your server you specify that all users signed by your CA are allowed to acces
 TrustedUserCAKeys /etc/ssh/ca.pub
 ```
 
-Now if a developer generated their public-private key pair, they simply send you their public key. Then you sign their public key to generate their certificate:
+Each developer generates their public-private key pair and sends you only the public key:
+
+```bash
+ssh-keygen -t ecdsa -b 384 -f ~/.ssh/id_ecdsa
+```
+
+Then you sign their public key to generate their certificate:
 
 ```bash
 # Inside your ~/my-ca folder, sign their public key (here: id_ecdsa.pub)
-ssh-keygen -s ca -I USER_ID -V +12w -z 1 id_ecdsa.pub
+ssh-keygen -s ca -I USER_ID -n LOGIN_NAME -V +12w -z 1 id_ecdsa.pub
 ```
 
 Quick explanation:
@@ -50,12 +58,27 @@ Quick explanation:
 |Option|Explanation|
 |---|---|
 |```-s ca```|you want to use your CA to sign|
-|```-I USER_ID```|the id of your user / the username|
-|```-V +12w```|how long before the certificate expires - here valid for 12 weeks|
+|```-I USER_ID```|the id of your user / the username. The server writes it to its log at every login|
+|```-n LOGIN_NAME```|the user name on the server that this person may log in as, several can be separated by commas. Without it the server refuses the certificate|
+|```-V +12w```|how long before the certificate expires - here valid for 12 weeks. A stolen key works until then unless you revoke it, so shorter is safer|
 |```-z 1```|the serial number of this certificate - can be used to make this particular certificate invalid later, should be unique|
 |```id_ecdsa.pub```|the public key of the developer which you want to sign|
 
 It will generate the certificate ```id_ecdsa-cert.pub``` which you can send to the developer and they put it into their ```~/.ssh``` folder next to their public-private key pair.
+
+Test the configuration and restart the SSH server, then check that the login with the certificate works:
+
+```bash
+sshd -t && systemctl restart ssh # the service is named sshd on RHEL-based systems
+```
+
+Once it works, stop the server from accepting the keys in ```~/.ssh/authorized_keys```. Otherwise anybody who gets in once can add a key there, and that key keeps working after the certificate expires or is revoked. Add this line to ```/etc/ssh/sshd_config``` and restart the SSH server again:
+
+```conf
+AuthorizedKeysFile none
+```
+
+**Warning: after this change a certificate is the only way to log in. Keep your current session open and test the login from a second terminal, otherwise you might lose access to your server!**
 
 #### Advanced
 
@@ -67,7 +90,7 @@ On the server, create the folder to configure access:
 mkdir /etc/ssh/auth_principals
 ```
 
-Inside that folder, you can create files with the name of the server user that someone could login as. For example to grant *root* access to some roles, add the file ```/etc/ssh/auth_principals/root```.  
+Inside that folder, you can create files with the name of the server user that someone could login as. For example to let some roles log in as *ubuntu*, add the file ```/etc/ssh/auth_principals/ubuntu```.  
 Now edit the file and add the roles, one per line:
 
 ```conf
@@ -75,11 +98,15 @@ admin
 senior-developer
 ```
 
+Do not create a file for *root*: the root login stays disabled, see [Hardening the SSH server](#hardening-the-ssh-server).
+
 Configure the server to use roles by again adding a line to ```/etc/ssh/sshd_config```:
 
 ```conf
 AuthorizedPrincipalsFile /etc/ssh/auth_principals/%u
 ```
+
+**Warning: from now on the login name in a certificate is no longer enough. A server user can only be reached with a certificate that has one of the roles in the file of that user, and a user without a file cannot be reached with a certificate at all. Create the files before you add this line!**
 
 This is how you sign a key with roles:
 
@@ -91,7 +118,7 @@ ssh-keygen -s ca -I USER_ID -n ROLE1,ROLE2 -V +12w -z 2 id_ecdsa.pub
 
 ### Revoking keys
 
-Finally, if you want to invalidate a certificate, you can do that by the user name or the serial number of the certicate (```-z``` flag). It’s recommended to make a list of generated certificates in an Excel spreadsheet or have a database depending on the number of your users.
+Finally, if you want to invalidate a certificate, you can do that by the user name or the serial number of the certificate (```-z``` flag). It’s recommended to make a list of generated certificates in an Excel spreadsheet or have a database depending on the number of your users.
 
 ```bash
 ssh-keygen -k -f revoked-keys -u -s ca list-to-revoke
@@ -114,7 +141,40 @@ To make the server respect revoked keys, you need to add the generated / updated
 RevokedKeys /etc/ssh/revoked-keys
 ```
 
-**Warning: Make sure that the ```revoked-keys``` file is accessable and readable, otherwise you might lose access to your server!**
+Copy the updated file to every server each time you revoke something: a server only knows the revocations in its own copy.
+
+**Warning: Make sure that the ```revoked-keys``` file is accessible and readable, otherwise you might lose access to your server!**
+
+### Host certificates
+
+The same idea works for the servers. If you sign the host key of each server, the clients can verify a server that they have never seen before, or whose host keys were regenerated, without the "host key has changed" warning that people learn to ignore.
+
+Generate a second CA for the hosts. With separate keys, a leak of one of them does not affect the other:
+
+```bash
+# Inside your ~/my-ca folder
+ssh-keygen -t ecdsa -b 384 -C "Host CA" -f host-ca
+```
+
+Copy the public host key of the server (for example ```/etc/ssh/ssh_host_ecdsa_key.pub```) to your CA machine and sign it. The ```-h``` option makes it a host certificate, and ```-n``` must list every name and address that the clients use to reach this server:
+
+```bash
+ssh-keygen -s host-ca -I server.example.com -h -n server.example.com,10.5.5.10 -V +52w ssh_host_ecdsa_key.pub
+```
+
+Copy the generated ```ssh_host_ecdsa_key-cert.pub``` to ```/etc/ssh/``` on the server, add this line to ```/etc/ssh/sshd_config``` and restart the SSH server:
+
+```conf
+HostCertificate /etc/ssh/ssh_host_ecdsa_key-cert.pub
+```
+
+On the clients, add one line to ```~/.ssh/known_hosts``` (or to ```/etc/ssh/ssh_known_hosts``` for all the users of the machine). It says which hosts the CA may vouch for, followed by the content of ```host-ca.pub```:
+
+```conf
+@cert-authority *.example.com,10.5.5.* ecdsa-sha2-nistp384 AAAA...
+```
+
+Sign the host key again before the certificate expires and every time the host key is regenerated. Repeat this for each host key type that the server has.
 
 ## SSH Bastion
 
@@ -140,9 +200,9 @@ Host 10.5.5.*
     ProxyJump bastion.example.com
 ```
 
-With the configurtion above in place, the user only needs to execute ```ssh 10.5.5.10```.
+With the configuration above in place, the user only needs to execute ```ssh 10.5.5.10```.
 
-**If the basion is not configured with the private key to access the destination host, or it uses a different key, you will need to apend the `IdentityFile` and `User` to the destination host configuration. You also need to create a configuration for the bastion server.**
+**With `ProxyJump` your machine logs in to the bastion and then, through it, to the destination host. Both logins use the key and the certificate on your machine, so never copy private keys to the bastion. If the two hosts need a different user or key, add the `User` and `IdentityFile` to the configuration of each host:**
 
 ```conf
 Host bastion.example.com
@@ -164,49 +224,50 @@ Host remote-host
 
 ### Use the bastion as a SOCKS5 Proxy
 
-With the following configuration set run `ssh my-bastion`:
+With the following configuration set run `ssh -N my-bastion`. The `-N` option keeps the connection open without starting a session, which the bastion refuses:
 
 ```conf
 Host my-bastion
 	Hostname <bastion_ip>
-	User ubuntu
+	User bastionuser
 	Identityfile <path_to_private_key.key>
 	DynamicForward 8080
 	Compression yes # Optional
 	LogLevel QUIET # Optional
 ```
 
-This creates a SOCKS5 proxy on `localhost:8080`. You need to configure your browser to use the proxy like you configure it for Tor from proxy settings.
+This creates a SOCKS5 proxy on `localhost:8080`. You need to configure your browser to use the proxy like you configure it for Tor from proxy settings. The proxy only reaches the destinations that the `PermitOpen` line of the bastion allows, see the next section.
 
 ### Bastion configuration
 
-we need to disable interactive SSH sessions so regular users won’t be able to SSH into the bastion.
-
-Update ```/etc/ssh/sshd_config```:
-
-```conf
-# Prohibit regular SSH clients from allocating virtual terminals, forward X11, etc:
-PermitTTY no
-X11Forwarding no
-PermitTunnel no
-GatewayPorts no
-
-# Prohibit launching any remote commands:
-ForceCommand /usr/sbin/nologin
-```
-
-The configuration above will completely disable SSH logins into the bastion server, for everybody.  
-You may also want to allow SSH sessions for certain users.
-
-For that to work, create a separate user account for regular users. In this example we’ll call it ```bastionuser```:
+Regular users must only be able to jump through the bastion, not log in to it. Create a separate user account for them, in this example we’ll call it ```bastionuser```, and add this block at the end of ```/etc/ssh/sshd_config```:
 
 ```conf
 Match User bastionuser
+	# No terminal and no remote commands
 	PermitTTY no
+	ForceCommand /usr/sbin/nologin
+
+	# Only jump to the SSH port of other hosts, nothing else
+	AllowTcpForwarding local
+	PermitOpen *:22
+	AllowAgentForwarding no
+	AllowStreamLocalForwarding no
 	X11Forwarding no
 	PermitTunnel no
 	GatewayPorts no
-	ForceCommand /usr/sbin/nologin
+```
+
+Keep in mind:
+
+* `PermitOpen` lists the destinations that can be reached through the bastion, as `host:port` separated by spaces. A `*` in place of the host means any host. Without this line the bastion forwards to every host and port that it can reach, including its own local services and the metadata endpoint of a cloud provider. If you use the SOCKS5 proxy, add the ports that you need, for example `PermitOpen *:22 *:443`.
+* The administrators of the bastion keep their own user account, which this block does not touch. If you put the same lines outside of a `Match` block, nobody can log in to the bastion anymore, administrators included: only do that if you have console access.
+* All the regular users share the `bastionuser` account, but the server logs the ID of the certificate (the `-I` value) at every login, so you can still tell who connected. This only holds if every person has their own certificate.
+
+Test the configuration, then restart the SSH server:
+
+```bash
+sshd -t && systemctl restart ssh # the service is named sshd on RHEL-based systems
 ```
 
 The regular users will have to use the following client configuration:
@@ -216,7 +277,7 @@ Host 10.5.5.*
     ProxyJump bastionuser@bastion.example.com
 ```
 
-The examples above will work only if the public SSH keys of your users are copied to both the bastion host and the destination machines.
+The bastion and the destination machines must both trust your CA, see [How to properly manage keys](#how-to-properly-manage-keys). The certificate of a user must be valid on both: sign it with `bastionuser` and with the login name (or the role) for the destination machines, for example `-n bastionuser,LOGIN_NAME`.
 
 ## Hardening the SSH server
 
@@ -232,12 +293,15 @@ PermitRootLogin no
 PasswordAuthentication no
 AuthenticationMethods publickey
 
-# Configure idle time logout in seconds
+# Drop connections whose client stopped responding (it is probed after 300 seconds of silence)
 ClientAliveInterval 300
 
-# Explicitly Allow SSH users
-AllowUsers bastionuser
+# Explicitly allow SSH users. Replace the placeholders with all the users of this server
+# (on the bastion: bastionuser and the administrators): everybody else is locked out
+AllowUsers <user1> <user2>
 ```
+
+`ClientAliveInterval` does not log out a user who is idle. If you need that and the server runs OpenSSH 9.2 or newer, also add `ChannelTimeout session:*=30m`, which closes a session after 30 minutes without traffic.
 
 **You should also change the port SSH server is lisening on to avoid SSH port scanning (which creates quite a lot of noise in the logs and IDSes), but do not be lazy and use ports that end in 22 such as 10022 or 30022, those are easy to guess.**
 
@@ -274,7 +338,7 @@ About the key exchange algorithms:
 Before you start, on any version:
 
 1. **Re-issue the user keys and the CA key with a key type from the table. Every configuration below rejects Ed25519 and ECDSA P-256 user keys and certificates, so otherwise you might lose access to your server!**
-2. If you applied an older version of this guide, delete `/etc/ssh/sshd_config.d/ssh-audit_hardening.conf`.
+2. If you applied an older version of this guide, delete `/etc/ssh/sshd_config.d/ssh-audit_hardening.conf` and `/etc/ssh/sshd_config.d/hardening.conf`. The file is now named `00-hardening.conf`, because `sshd` keeps the first value that it reads for each option and reads the files of this folder in name order.
 3. Keep your current session open until the last step of the procedure succeeded.
 
 #### OpenSSH 8.9 to 9.0
@@ -292,7 +356,7 @@ ssh-keygen -t rsa -b 4096 -f /etc/ssh/ssh_host_rsa_key -N ""
 **Step 2.** Write the configuration:
 
 ```bash
-cat > /etc/ssh/sshd_config.d/hardening.conf << 'EOF'
+cat > /etc/ssh/sshd_config.d/00-hardening.conf << 'EOF'
 # Host keys: ECDSA P-384 and RSA 4096
 HostKey /etc/ssh/ssh_host_ecdsa_key
 HostKey /etc/ssh/ssh_host_rsa_key
@@ -339,7 +403,7 @@ ssh-keygen -t rsa -b 4096 -f /etc/ssh/ssh_host_rsa_key -N ""
 **Step 2.** Write the configuration:
 
 ```bash
-cat > /etc/ssh/sshd_config.d/hardening.conf << 'EOF'
+cat > /etc/ssh/sshd_config.d/00-hardening.conf << 'EOF'
 # Host keys: ECDSA P-384 and RSA 4096
 HostKey /etc/ssh/ssh_host_ecdsa_key
 HostKey /etc/ssh/ssh_host_rsa_key
@@ -387,7 +451,7 @@ ssh-keygen -t rsa -b 4096 -f /etc/ssh/ssh_host_rsa_key -N ""
 **Step 2.** Write the configuration:
 
 ```bash
-cat > /etc/ssh/sshd_config.d/hardening.conf << 'EOF'
+cat > /etc/ssh/sshd_config.d/00-hardening.conf << 'EOF'
 # Host keys: ECDSA P-384 and RSA 4096
 HostKey /etc/ssh/ssh_host_ecdsa_key
 HostKey /etc/ssh/ssh_host_rsa_key
@@ -436,7 +500,7 @@ ssh-keygen -t rsa -b 4096 -f /etc/ssh/ssh_host_rsa_key -N ""
 **Step 2.** Write the configuration:
 
 ```bash
-cat > /etc/ssh/sshd_config.d/hardening.conf << 'EOF'
+cat > /etc/ssh/sshd_config.d/00-hardening.conf << 'EOF'
 # Host keys: ML-DSA-44 + Ed25519 hybrid, then ECDSA P-384 and RSA 4096 for older clients
 HostKey /etc/ssh/ssh_host_mldsa44_ed25519_key
 HostKey /etc/ssh/ssh_host_ecdsa_key
@@ -493,7 +557,7 @@ ssh-keygen -t rsa -b 4096 -f /etc/ssh/ssh_host_rsa_key -N ""
 **Step 2.** Write the configuration:
 
 ```bash
-cat > /etc/ssh/sshd_config.d/hardening.conf << 'EOF'
+cat > /etc/ssh/sshd_config.d/00-hardening.conf << 'EOF'
 # Host keys: ML-DSA-87 + ECDSA P-384 hybrid, then ECDSA P-384 and RSA 4096 for older clients
 HostKey /etc/ssh/ssh_host_mldsa87_p384_key
 HostKey /etc/ssh/ssh_host_ecdsa_key
@@ -540,20 +604,45 @@ ubuntu ALL=(ALL) NOPASSWD:ALL
 
 ## SFTP Only
 
-- Create a user for the SFTP protocol with the following command: `useradd -m sftp.user` then inside `/home/sftp.user` create the path `sftp/upload`.
-- Change the owner of the `/home/sftp.user/sftp` to `root:root` and the `upload` folder to `sftp.user:sftp.user`.
-- Make the following changes in `/etc/sshd/sshd_config`:
-  - `AllowUsers ubuntu sftp.user`
-  - `Subsystem sftp internal-sftp`
-  - ```conf
-    Match User sftp.user
-        ChrootDirectory /home/sftp.user/sftp
-        X11Forwarding no
-        AllowTcpForwarding no
-        ForceCommand internal-sftp
-        PasswordAuthentication yes # optional
-    ```
-- Test the changes `sshd -t` then restart the SSH server `systemctl restart sshd`
+**Step 1.** Create the user and its folders. `sshd` only accepts a chroot directory if it and every folder above it are owned by `root` and not writable by anybody else, so it cannot be inside the home of the user:
+
+```bash
+useradd -m -s /usr/sbin/nologin sftp.user
+mkdir -p /srv/sftp/sftp.user/upload
+chown root:root /srv/sftp /srv/sftp/sftp.user
+chmod 755 /srv/sftp /srv/sftp/sftp.user
+chown sftp.user:sftp.user /srv/sftp/sftp.user/upload
+```
+
+**Step 2.** Make the following changes in `/etc/ssh/sshd_config`:
+
+- If the file has an `AllowUsers` line, add `sftp.user` to it.
+- Replace the existing `Subsystem sftp` line with `Subsystem sftp internal-sftp`. Do not add a second line: only the first one counts.
+- Add this block at the end of the file:
+
+```conf
+Match User sftp.user
+    ChrootDirectory /srv/sftp/%u
+    ForceCommand internal-sftp
+    PermitTTY no
+    X11Forwarding no
+    AllowTcpForwarding no
+    AllowAgentForwarding no
+```
+
+**Step 3.** Test the changes, then restart the SSH server:
+
+```bash
+sshd -t && systemctl restart ssh # the service is named sshd on RHEL-based systems
+```
+
+**Step 4.** Check that the user lands in the chroot and can only write to `upload`:
+
+```bash
+sftp sftp.user@server
+```
+
+The user logs in with a key and a certificate like everybody else, signed with `-n sftp.user`. Password login is not enabled, and the `AuthenticationMethods publickey` line of the hardening section blocks it anyway. If a partner really cannot use keys, add `PasswordAuthentication yes` and `AuthenticationMethods password` to the block above, and restrict who can reach the SSH port, because passwords can be brute-forced.
 
 ## Sources
 
