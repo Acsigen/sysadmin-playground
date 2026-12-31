@@ -220,7 +220,7 @@ The examples above will work only if the public SSH keys of your users are copie
 
 ## Hardening the SSH server
 
-Install a Host Intrusion Detection System such as [OSSEC](server-hardening.md#install--configure-ossec-hids) or Wazuh.
+Install a Host Intrusion Detection System such as [OSSEC](server-hardening.md#install--configure-ossec-hids) or Wazuh (which also uses OSSEC). You can also combine Suricata with Wazuh to have alerts directly in your SIEM.
 
 Apply the following configuration to the ```/etc/ssh/sshd_config``` file:
 
@@ -238,6 +238,8 @@ ClientAliveInterval 300
 # Explicitly Allow SSH users
 AllowUsers bastionuser
 ```
+
+**You should also change the port SSH server is lisening on to avoid SSH port scanning (which creates quite a lot of noise in the logs and IDSes), but do not be lazy and use ports that end in 22 such as 10022 or 30022, those are easy to guess.**
 
 ### Cryptography
 
